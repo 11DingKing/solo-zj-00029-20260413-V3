@@ -12,6 +12,7 @@ import com.github.yildizmy.exception.ElementAlreadyExistsException;
 import com.github.yildizmy.exception.InsufficientFundsException;
 import com.github.yildizmy.exception.NoSuchElementFoundException;
 import com.github.yildizmy.domain.entity.Wallet;
+import com.github.yildizmy.repository.TransactionRepository;
 import com.github.yildizmy.repository.WalletRepository;
 import com.github.yildizmy.validator.IbanValidator;
 import org.junit.jupiter.api.Test;
@@ -39,6 +40,9 @@ class WalletServiceTest {
 
     @Mock
     private WalletRepository walletRepository;
+
+    @Mock
+    private TransactionRepository transactionRepository;
 
     @Mock
     private TransactionService transactionService;
@@ -212,8 +216,8 @@ class WalletServiceTest {
         var toWallet = createTestWallet(2L, "TO123", "To Wallet", BigDecimal.valueOf(500));
         var request = createTestTransactionRequest("FROM123", "TO123", BigDecimal.valueOf(200));
 
-        when(walletRepository.findByIban("FROM123")).thenReturn(Optional.of(fromWallet));
-        when(walletRepository.findByIban("TO123")).thenReturn(Optional.of(toWallet));
+        when(walletRepository.findByIbanWithLock("FROM123")).thenReturn(Optional.of(fromWallet));
+        when(walletRepository.findByIbanWithLock("TO123")).thenReturn(Optional.of(toWallet));
         when(transactionService.create(request)).thenReturn(new CommandResponse(1L));
 
         var result = walletService.transferFunds(request);
@@ -232,8 +236,8 @@ class WalletServiceTest {
         var toWallet = createTestWallet(2L, "TO123", "To Wallet", BigDecimal.valueOf(500));
         var request = createTestTransactionRequest("FROM123", "TO123", BigDecimal.valueOf(200));
 
-        when(walletRepository.findByIban("FROM123")).thenReturn(Optional.of(fromWallet));
-        when(walletRepository.findByIban("TO123")).thenReturn(Optional.of(toWallet));
+        when(walletRepository.findByIbanWithLock("FROM123")).thenReturn(Optional.of(fromWallet));
+        when(walletRepository.findByIbanWithLock("TO123")).thenReturn(Optional.of(toWallet));
 
         assertThrows(InsufficientFundsException.class, () -> walletService.transferFunds(request));
     }
@@ -243,7 +247,7 @@ class WalletServiceTest {
         var toWallet = createTestWallet(1L, "TO123", "To Wallet", BigDecimal.valueOf(500));
         var request = createTestTransactionRequest(null, "TO123", BigDecimal.valueOf(200));
 
-        when(walletRepository.findByIban("TO123")).thenReturn(Optional.of(toWallet));
+        when(walletRepository.findByIbanWithLock("TO123")).thenReturn(Optional.of(toWallet));
         when(transactionService.create(request)).thenReturn(new CommandResponse(1L));
 
         var result = walletService.addFunds(request);
@@ -260,7 +264,7 @@ class WalletServiceTest {
         var fromWallet = createTestWallet(1L, "FROM123", "From Wallet", BigDecimal.valueOf(1000));
         var request = createTestTransactionRequest("FROM123", null, BigDecimal.valueOf(200));
 
-        when(walletRepository.findByIban("FROM123")).thenReturn(Optional.of(fromWallet));
+        when(walletRepository.findByIbanWithLock("FROM123")).thenReturn(Optional.of(fromWallet));
         when(transactionService.create(request)).thenReturn(new CommandResponse(1L));
 
         var result = walletService.withdrawFunds(request);

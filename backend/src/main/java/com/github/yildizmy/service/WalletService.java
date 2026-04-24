@@ -1,6 +1,7 @@
 package com.github.yildizmy.service;
 
 import com.github.yildizmy.config.MessageSourceConfig;
+import com.github.yildizmy.domain.entity.Transaction;
 import com.github.yildizmy.domain.entity.Wallet;
 import com.github.yildizmy.dto.mapper.WalletRequestMapper;
 import com.github.yildizmy.dto.mapper.WalletResponseMapper;
@@ -12,17 +13,19 @@ import com.github.yildizmy.dto.response.WalletResponse;
 import com.github.yildizmy.exception.ElementAlreadyExistsException;
 import com.github.yildizmy.exception.InsufficientFundsException;
 import com.github.yildizmy.exception.NoSuchElementFoundException;
+import com.github.yildizmy.repository.TransactionRepository;
 import com.github.yildizmy.repository.WalletRepository;
 import com.github.yildizmy.validator.IbanValidator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 
 import static com.github.yildizmy.common.MessageKeys.*;
 
@@ -34,10 +37,9 @@ import static com.github.yildizmy.common.MessageKeys.*;
 @RequiredArgsConstructor
 public class WalletService {
 
-    private static final int MAX_RETRY_ATTEMPTS = 3;
-
     private final MessageSourceConfig messageConfig;
     private final WalletRepository walletRepository;
+    private final TransactionRepository transactionRepository;
     private final TransactionService transactionService;
     private final WalletRequestMapper walletRequestMapper;
     private final WalletResponseMapper walletResponseMapper;
@@ -95,6 +97,18 @@ public class WalletService {
     }
 
     /**
+     * Fetches a single wallet by iban with pessimistic write lock.
+     * Used for concurrent-safe operations like transfers.
+     *
+     * @param iban
+     * @return Wallet
+     */
+    public Wallet getByIbanWithLock(String iban) {
+        return walletRepository.findByIbanWithLock(iban)
+                .orElseThrow(() -> new NoSuchElementFoundException(messageConfig.getMessage(ERROR_WALLET_NOT_FOUND)));
+    }
+
+    /**
      * Fetches all wallets based on the given paging and sorting parameters.
      *
      * @param pageable
@@ -133,42 +147,30 @@ public class WalletService {
     }
 
     /**
-     * Transfer funds between wallets with optimistic locking retry.
-     *
-     * @param request
-     * @return id of the transaction
-     */
-    public CommandResponse transferFunds(TransactionRequest request) {
-        int attempt = 0;
-        while (attempt < MAX_RETRY_ATTEMPTS) {
-            try {
-                return doTransferFunds(request);
-            } catch (ObjectOptimisticLockingFailureException e) {
-                attempt++;
-                log.warn("Optimistic locking failure during transfer, attempt {} of {}", attempt, MAX_RETRY_ATTEMPTS);
-                if (attempt >= MAX_RETRY_ATTEMPTS) {
-                    throw new com.github.yildizmy.exception.OptimisticLockingFailureException(
-                            messageConfig.getMessage(ERROR_OPTIMISTIC_LOCKING_FAILURE), e);
-                }
-            }
-        }
-        throw new com.github.yildizmy.exception.OptimisticLockingFailureException(
-                messageConfig.getMessage(ERROR_OPTIMISTIC_LOCKING_FAILURE));
-    }
-
-    /**
-     * Internal method to perform the actual transfer.
+     * Transfer funds between wallets with pessimistic locking for concurrency control.
+     * Includes idempotency check and amount precision validation.
      *
      * @param request
      * @return id of the transaction
      */
     @Transactional
-    protected CommandResponse doTransferFunds(TransactionRequest request) {
-        final Wallet toWallet = getByIban(request.getToWalletIban());
-        final Wallet fromWallet = getByIban(request.getFromWalletIban());
+    public CommandResponse transferFunds(TransactionRequest request) {
+        validateAmountPrecision(request.getAmount());
 
-        if (fromWallet.getBalance().compareTo(request.getAmount()) < 0)
+        if (request.getReferenceNumber() != null) {
+            final Optional<Transaction> existingTransaction = transactionRepository.findByReferenceNumber(request.getReferenceNumber());
+            if (existingTransaction.isPresent()) {
+                log.info("Duplicate transfer request detected with referenceNumber: {}", request.getReferenceNumber());
+                return CommandResponse.builder().id(existingTransaction.get().getId()).build();
+            }
+        }
+
+        final Wallet fromWallet = getByIbanWithLock(request.getFromWalletIban());
+        final Wallet toWallet = getByIbanWithLock(request.getToWalletIban());
+
+        if (fromWallet.getBalance().compareTo(request.getAmount()) < 0) {
             throw new InsufficientFundsException(messageConfig.getMessage(ERROR_INSUFFICIENT_FUNDS));
+        }
 
         fromWallet.setBalance(fromWallet.getBalance().subtract(request.getAmount()));
         toWallet.setBalance(toWallet.getBalance().add(request.getAmount()));
@@ -182,38 +184,42 @@ public class WalletService {
     }
 
     /**
-     * Adds funds to the given wallet with optimistic locking retry.
+     * Validates that the amount has exactly two decimal places.
      *
-     * @param request
-     * @return id of the transaction
+     * @param amount
      */
-    public CommandResponse addFunds(TransactionRequest request) {
-        int attempt = 0;
-        while (attempt < MAX_RETRY_ATTEMPTS) {
-            try {
-                return doAddFunds(request);
-            } catch (ObjectOptimisticLockingFailureException e) {
-                attempt++;
-                log.warn("Optimistic locking failure during add funds, attempt {} of {}", attempt, MAX_RETRY_ATTEMPTS);
-                if (attempt >= MAX_RETRY_ATTEMPTS) {
-                    throw new com.github.yildizmy.exception.OptimisticLockingFailureException(
-                            messageConfig.getMessage(ERROR_OPTIMISTIC_LOCKING_FAILURE), e);
-                }
-            }
+    private void validateAmountPrecision(BigDecimal amount) {
+        if (amount == null) {
+            throw new IllegalArgumentException("Amount cannot be null");
         }
-        throw new com.github.yildizmy.exception.OptimisticLockingFailureException(
-                messageConfig.getMessage(ERROR_OPTIMISTIC_LOCKING_FAILURE));
+        if (amount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("Amount must be positive");
+        }
+        if (amount.scale() > 2) {
+            throw new IllegalArgumentException("Amount must have at most two decimal places");
+        }
     }
 
     /**
-     * Internal method to perform the actual add funds.
+     * Adds funds to the given wallet with pessimistic locking for concurrency control.
+     * Includes idempotency check and amount precision validation.
      *
      * @param request
      * @return id of the transaction
      */
     @Transactional
-    protected CommandResponse doAddFunds(TransactionRequest request) {
-        final Wallet toWallet = getByIban(request.getToWalletIban());
+    public CommandResponse addFunds(TransactionRequest request) {
+        validateAmountPrecision(request.getAmount());
+
+        if (request.getReferenceNumber() != null) {
+            final Optional<Transaction> existingTransaction = transactionRepository.findByReferenceNumber(request.getReferenceNumber());
+            if (existingTransaction.isPresent()) {
+                log.info("Duplicate add funds request detected with referenceNumber: {}", request.getReferenceNumber());
+                return CommandResponse.builder().id(existingTransaction.get().getId()).build();
+            }
+        }
+
+        final Wallet toWallet = getByIbanWithLock(request.getToWalletIban());
 
         toWallet.setBalance(toWallet.getBalance().add(request.getAmount()));
 
@@ -225,41 +231,29 @@ public class WalletService {
     }
 
     /**
-     * Withdraw funds from the given wallet with optimistic locking retry.
-     *
-     * @param request
-     * @return id of the transaction
-     */
-    public CommandResponse withdrawFunds(TransactionRequest request) {
-        int attempt = 0;
-        while (attempt < MAX_RETRY_ATTEMPTS) {
-            try {
-                return doWithdrawFunds(request);
-            } catch (ObjectOptimisticLockingFailureException e) {
-                attempt++;
-                log.warn("Optimistic locking failure during withdraw, attempt {} of {}", attempt, MAX_RETRY_ATTEMPTS);
-                if (attempt >= MAX_RETRY_ATTEMPTS) {
-                    throw new com.github.yildizmy.exception.OptimisticLockingFailureException(
-                            messageConfig.getMessage(ERROR_OPTIMISTIC_LOCKING_FAILURE), e);
-                }
-            }
-        }
-        throw new com.github.yildizmy.exception.OptimisticLockingFailureException(
-                messageConfig.getMessage(ERROR_OPTIMISTIC_LOCKING_FAILURE));
-    }
-
-    /**
-     * Internal method to perform the actual withdraw.
+     * Withdraw funds from the given wallet with pessimistic locking for concurrency control.
+     * Includes idempotency check and amount precision validation.
      *
      * @param request
      * @return id of the transaction
      */
     @Transactional
-    protected CommandResponse doWithdrawFunds(TransactionRequest request) {
-        final Wallet fromWallet = getByIban(request.getFromWalletIban());
+    public CommandResponse withdrawFunds(TransactionRequest request) {
+        validateAmountPrecision(request.getAmount());
 
-        if (fromWallet.getBalance().compareTo(request.getAmount()) < 0)
+        if (request.getReferenceNumber() != null) {
+            final Optional<Transaction> existingTransaction = transactionRepository.findByReferenceNumber(request.getReferenceNumber());
+            if (existingTransaction.isPresent()) {
+                log.info("Duplicate withdraw request detected with referenceNumber: {}", request.getReferenceNumber());
+                return CommandResponse.builder().id(existingTransaction.get().getId()).build();
+            }
+        }
+
+        final Wallet fromWallet = getByIbanWithLock(request.getFromWalletIban());
+
+        if (fromWallet.getBalance().compareTo(request.getAmount()) < 0) {
             throw new InsufficientFundsException(messageConfig.getMessage(ERROR_INSUFFICIENT_FUNDS));
+        }
 
         fromWallet.setBalance(fromWallet.getBalance().subtract(request.getAmount()));
 

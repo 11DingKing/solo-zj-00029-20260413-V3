@@ -122,6 +122,7 @@ public class TransactionService {
      * @param request
      * @return id of the created transaction
      */
+    @Transactional
     public CommandResponse create(TransactionRequest request) {
         final Transaction transaction = transactionRequestMapper.toTransaction(request);
         transactionRepository.save(transaction);
