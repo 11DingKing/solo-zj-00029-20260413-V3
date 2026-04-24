@@ -45,9 +45,21 @@ export default function WalletToWallet() {
     });
   };
 
+  const generateUUID = () => {
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      const v = c === 'x' ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  };
+
   const handleSubmit = (event) => {
     event.preventDefault();
-    HttpService.postWithAuth('/wallets/transfer', formValues)
+    const requestData = {
+      ...formValues,
+      referenceNumber: generateUUID(),
+    };
+    HttpService.postWithAuth('/wallets/transfer', requestData)
       .then((response) => {
         enqueueSnackbar('Transfer completed successfully', { variant: 'success' });
         navigate('/transactions');

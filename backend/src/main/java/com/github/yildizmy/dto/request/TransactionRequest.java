@@ -30,6 +30,7 @@ public class TransactionRequest {
 
     private Instant createdAt;
 
+    @NotNull(message = "{validation.field.referenceNumber.required}")
     private UUID referenceNumber;
 
     private Status status;
